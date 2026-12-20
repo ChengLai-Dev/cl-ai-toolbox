@@ -128,4 +128,99 @@ python metrics.py                      # 指标
 python contact_sheet.py                # 并排联系表
 ```
 
+## 八、新增后端：Ideogram 4.6 / SenseNova U1.6（2026-12 验证）
+
+| 项 | Ideogram 4.6 | SenseNova U1.6 |
+|---|---|---|
+| 权重根目录 | `models\ideogram46` | `models\sensenova` |
+| 路径配置 | `configs\ideogram46-paths.yaml` | `configs\sensenova-paths.yaml` |
+| 切模型 | `switch-model.ps1 -Model ideogram46` | `switch-model.ps1 -Model sensenova` |
+| 可复用 workflow | `workflows\api-tests\ideogram46_slime.json` | `workflows\api-tests\sensenova_slime.json` |
+| 提交与轮询 | `scripts\run_comfy_prompt.py <workflow>` | 同左 |
+| 1024² 耗时 | 98.5 s | 68.0 s |
+| 显存 | 峰值约 7.6 GB（动态加载，权重 9142 MB staged） | 峰值约 7.6 GB（TextEncoder 8955 MB staged） |
+| 许可 | Ideogram 4.6 dev：小规模商用（年收入 < 100 万美元），禁托管 API | Apache-2.0 |
+
+关键接线：
+
+```
+# Ideogram 4.6
+UNETLoader(ideogram_4.6_int8_convrot) + CLIPLoader(type=ideogram4)
+→ CLIPTextEncode(JSON caption) → Ideogram4Scheduler(12, 1024, 1024, 1.25, 2.25, 0.25)
+→ KSamplerSelect(euler) + RandomNoise + BasicGuider + SamplerCustomAdvanced
+→ VAEDecode(flux2-vae) → SaveImage
+
+# SenseNova U1.6
+CheckpointLoaderSimple(sensenova_u1.6_8b_mot_int8_convrot)
+→ LoraLoaderModelOnly(8step LoRA) → SenseNovaSamplingOptions(shift=3.0)
+→ CLIPTextEncode(pos/neg) → SenseNovaConditioning(task="image")
+→ KSampler(8 步, cfg 1.0, euler/simple, EmptyHiDreamO1LatentImage 1024²)
+→ VAEDecode → SaveImage
+```
+
+踩过的坑：
+
+1. **SenseNova 不能用 `SenseNovaInterleaveDecode`** 解 `task=image` 的结果，那个节点要求 interleave/self-correction 的 conditioning，会抛 `ValueError`。走普通 `VAEDecode`。
+2. **Ideogram 只吃结构化 JSON caption**；`style_description` 必须含 `aesthetics` / `lighting` / `medium` + (`photo` 或 `art_style`)，键顺序严格。
+3. **SenseNova 的 VAE 输出是 RGBA**，但生成内容仍偏"渲染感"，白底提示词不保证纯白。
+4. 两者都要求**同一时刻只跑一个模型**：16 GB 级权重靠磁盘流式换入，两个同时开会互相拖死。
+
+
 每张图的 prompt / seed / 步数 / CFG / sampler / 耗时 / 峰值显存写在同名 `.json` 账本里。
+
+## 八、白边与白洞实测（2026-11-29）
+
+### 两类白边要分开
+
+对 512² 骷髅源图沿轮廓逐层采样：
+
+| 位置 | 像素特征 | 结论 |
+|---|---|---|
+| 剪影外圈 1px | `alpha=127`、`RGB=(255,255,255)` | 抠图残留：RGB 里混着白底 |
+| 黑描边内侧 1~3px | `alpha=255`、`RGB=(255,255,255)` | 画进图里的白描边，不是残留 |
+
+抠图类模型（BiRefNet / RMBG / SAM / ViTMatte）只输出剪影 alpha，第二类对它不可见——
+所以"换个更好的抠图模型"解决不了内侧白线，这一点先确认再选方案。
+
+### 规则法能到哪一步
+
+几何判据（亮 + 中性 + 剪影 12px 内 + 外侧 3px 内有深色描边 → 用描边色填）：
+
+- 剪影 12px 内亮中性像素：**1837 → 137**
+- 游戏内截图：外圈干净了，**内侧轮廓白线仍在**
+- 附带代价：描边视觉上加粗 1~2px
+
+封闭白洞（手臂与身体之间）另有一条判据：洞被深色描边围着，骨白高光被暖色填充围着。
+实测外圈 2px 内深色占比：真洞 0.44 / 0.44，高光 0.27 / 0.00，阈值 0.35 可分。
+
+### 参考图编辑的结果
+
+同一个源图，FLUX 3 Klein 参考图编辑（`ReferenceMultiLatent` 路径，keep resolution）：
+
+| 项 | 值 |
+|---|---|
+| 步数 / CFG / sampler / scheduler / denoise | 16 / 1.0 / euler / simple / 1.0 |
+| 分辨率 | 与输入一致（512²） |
+| 耗时 | 约 60–90 s（8GB，含加载） |
+| 白边 | 整圈为零，黑描边完整 |
+| 细节代价 | 剑刃高光、肋骨细节轻微简化 |
+| 输出 | 黑底 RGB，无 alpha；**沿用原图 alpha** 即可，位置对得上 |
+
+提示词（实测有效的那一条）：
+
+```
+Remove the white outline stroke around the skeleton: the white rim inside the black
+contour must be filled with the neighbouring bone, cloth and metal colours. Keep the
+black contour line, the sword, the pose and every other detail unchanged.
+```
+
+换成弱一点的措辞（"recolor the thin white rim…"）会残留一块白，说明这类编辑对指令强度敏感，
+不要指望换个同义词还有同样效果。
+
+### ComfyUI 图的两个坑
+
+1. `ReferenceMultiLatent` 的 `resolution` 在 API 格式里必须是**字符串**（`"keep resolution"`）；
+   写成 `{"resolution": "keep resolution"}` 会报 `execute() missing 1 required positional argument`。
+2. `SaveImage` 输出名固定，多组实验要自己加前缀区分，否则互相覆盖。
+
+脚本：`scripts/flux_remove_white_rim.py`（编辑 + 套 alpha，一条命令）。

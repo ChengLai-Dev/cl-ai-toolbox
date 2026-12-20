@@ -72,6 +72,15 @@ codeload 是 GitHub 少数官方直连可用的通道，适合 tarball 场景。
 | 华为云 | 10.28 | 10.29 |
 | registry.npmjs.org 官方 | 3.76 | 5.63 |
 
+## PyTorch wheel（`torch-2.8.0+cu128-cp311-cp311-win_amd64.whl`，20MB Range 样本，2026-12-17）
+
+| 源 | 平均 MB/s | 结果 |
+|---|---:|---|
+| 上交镜像 `mirror.sjtu.edu.cn/pytorch-wheels/cu128/` | 6.86 | 可用 |
+| 官方 `download.pytorch.org/whl/cu128/` | 0.26 | 可用但极慢（3GB 要数小时） |
+| 阿里云 `mirrors.aliyun.com/pytorch-wheels/cu128/` | — | 404 |
+| 南大 `mirrors.nju.edu.cn/pytorch-wheels/cu128/` | — | 404 |
+
 ## HuggingFace（all-MiniLM-L6-v2，86.7MB）
 
 | 源 | 平均 MB/s | 峰值 MB/s | 落地地址 |

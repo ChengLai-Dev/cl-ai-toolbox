@@ -74,6 +74,8 @@ FriendlyName : Widget Json Bridge
 | `slot` | 父容器分配的槽位（根节点为 `null` 或省略） |
 | `children` | 子控件数组 |
 
+`children` 只能挂在容器上：`CanvasPanel` / `VerticalBox` / `HorizontalBox` / `Overlay` / `ScrollBox` / `GridPanel` / `WrapBox` / `UniformGridPanel` 等；**单子容器**（`SizeBox` / `Border` / `Button` / `ScaleBox` / `NamedSlot` / `WidgetSwitcher` 的每个槽…）最多一个子控件，塞第二个直接导入失败；叶子控件（`TextBlock` / `Image` / `Spacer` / `ProgressBar`）不能有 `children`。
+
 ### `designSizeMode`（默认写 `Desired`）
 
 设计器工具栏那个 `Fill Screen / Custom / Custom on Screen / Desired / Desired on Screen` 下拉，存的是 `UUserWidget::DesignSizeMode`（生成类 CDO，`WITH_EDITORONLY_DATA`），**不在 WidgetTree 里**。所以：
@@ -122,6 +124,29 @@ FriendlyName : Widget Json Bridge
 > 这是属性片段，不是完整 WBP JSON。`FillImage` / `MarqueeImage` 只写要改的字段即可；不要写 `"..."` 之类的占位键，未知字段会让整次导入失败。
 
 > 只写要改的字段时，不要删掉同级其它字段；未写的字段会取类默认值，不是“保持当前值”。
+
+## 命名：Hierarchy 显示名 ≠ 对象名
+
+Hierarchy 里那行文字不一定是对象名。引擎逻辑（`Widget.cpp:1234` `IsGeneratedName` / `1279` `GetDisplayNameBase`）：
+
+- 名字**等于类名**、或以**「类名_」开头**，且该控件不是变量 → 显示**类名**（`Border_IconFrame` 在面板上显示成 `Border`）
+- 否则 → 显示对象名（若设过编辑器专用的 `DisplayLabel` 则显示它；`DisplayLabel` 只在编辑器存在，JSON 也不导出）
+
+后果：Designer 里看到 `Border` / `Overlay`，代码里 `GetName()` / `FindWidget` / `BindWidget` / `SeekWidget` 拿到的却是 `Border_IconFrame` / `Overlay_Icon`。照面板上的名字写路径 → 找不到控件 → 运行期空指针，而且**编译期不报错**。
+
+规则：
+
+| 要求 | 做法 |
+|---|---|
+| 显示名 = 对象名 | 对象名不用「类名_」前缀：写 `IconFrame_Border` / `Icon_Overlay` / `Frame_Fill`，不要 `Border_IconFrame` / `Overlay_Icon` |
+| 语义前缀安全 | `Img_` / `Text_` / `Btn_` / `Grid_` / `Size_` / `VB_` / `HB_` 都不与类名撞（类名是 `Image` `TextBlock` `Button` `UniformGridPanel` `SizeBox` `VerticalBox` `HorizontalBox`） |
+| 交付前核对 | Hierarchy 里某控件被显示成类名（而不是你写的名字）→ 对象名带了「类名_」前缀，改掉 |
+
+**插件会自动对齐**：导入时对每个控件执行 `SetDisplayLabel(对象名)`（在控件迁进真实 WidgetTree、Rename 之后），所以面板名字不会再被替换成类名，也不用你手写 `DisplayLabel`；手动设的会在下次重建时被覆盖，别依赖它。
+
+非变量控件在面板上会显示成 `[名字]`（TextBlock 还会带文本摘要），方括号和摘要都来自 `GetLabelTextWithMetadata()`（`Widget.cpp:1264`），是引擎固定格式；检查比的是去掉装饰的 `GetLabelText()`（`Widget.h:1062`，仅 `WITH_EDITOR`）。两者都不能当运行期查找键。
+
+命名检查（诊断用，**不阻断导入**）：导入后、Designer 保存后各跑一次，不一致写进 Output Log（`WidgetJsonBridge[Import]` / `[Save]`）；变量控件记 Error、装饰节点记 Warning，`WidgetJsonBridge.StrictNameCheck 1` 全部升级为 Error，`WidgetJsonBridge.ValidateNames` 只扫 `/Game` 做全量体检。
 
 ## 属性值格式
 
@@ -237,6 +262,28 @@ VerticalBox / HorizontalBox 的槽：`Padding`、`Size`、`HorizontalAlignment`�
 
 `UButtonSlot`：`Padding`、`HorizontalAlignment`、`VerticalAlignment`。
 
+### 对齐默认值（5.8 源码实测）
+
+不写 `HorizontalAlignment` / `VerticalAlignment` 就是**用该 Slot 类的默认值**，而默认值不是一视同仁：
+
+| Slot 类 | 默认对齐 |
+|---|---|
+| `OverlaySlot`、`UniformGridSlot` | **HAlign_Left / VAlign_Top** |
+| `ButtonSlot`、`ScaleBoxSlot` | **HAlign_Center / VAlign_Center** |
+| `CanvasPanelSlot` | 锚点 (0,0)、对齐 (0,0)、尺寸 100×30 |
+| `SizeBoxSlot`、`VerticalBoxSlot`、`HorizontalBoxSlot`、`ScrollBoxSlot`、`GridSlot`、`WrapBoxSlot`、`WidgetSwitcherSlot`、`BackgroundBlurSlot`、`WindowTitleBarAreaSlot` | Fill / Fill |
+
+依据：`Engine/Source/Runtime/UMG/Private/Components/<X>Slot.cpp` 构造函数。
+
+两个最常见的**静默失效**（不报错、只错位）：
+
+| 写法 | 后果 |
+|---|---|
+| `Overlay` 里放 `Image`，`properties: {}` | 按左上角 + `Brush.ImageSize` 画。空笔刷是 32×32；喂 512² 图标会直接溢出槽位 |
+| `Overlay` 里放空 `Border`（变暗层、遮罩底），`properties: {}` | DesiredSize 0×0，**等于不存在**，比错位更难发现 |
+
+所以：**放进 Overlay 的填充类控件（图标、遮罩、变暗层）一律显式写 `HAlign_Fill` / `VAlign_Fill`**；只有角标、倒计时数字这类才写 Left/Top/Center。
+
 **可靠做法**：需要某个控件的准确属性名与格式时，**导出 Property Schema 查表**（`Saved/WidgetJsonBridge/PropertySchema/slots/<类名>.json`），或手工摆一个 → Ctrl+S 回写照抄。不要靠文档。
 
 ## 事件绑定
@@ -311,23 +358,89 @@ AI 改 UIWidgets/**/*.json  ──ticker(1s)──> 重建 WidgetBlueprint ─�
 - **可撤销**：整个导入包在 `FScopedTransaction` 里，`WidgetTree->Modify()` 与控件 Rename 都在事务内（Ctrl+Z 路径未做 GUI 自动化实测）
 - **冲突文件不参与同步**：`*_editor_conflict.json` 会被 ticker 跳过，不会变成垃圾资产
 
-## 菜单（Tools > Widget Json Bridge）
-
-| 菜单项 | 作用 |
-|---|---|
-| Export Edited Widget to JSON | 把当前打开的 WBP 导出为 JSON（手动触发，**无视冲突检测直接覆盖**） |
-| Import All JSON Files | 清空同步记录并全量重导入 `UIWidgets/` 下所有 JSON |
-| Open Sync Folder | 打开 `UIWidgets` 目录 |
-| Open Docs Folder | 打开插件文档目录 |
-
 ## 已知限制
 
-- 动画（`WidgetAnimation`）、属性绑定、`BindWidget`、跨 WBP 命名槽引用 —— **未支持**
+- **支持**：布局 / 属性 / 事件绑定（`events`）、嵌入其它 WBP 实例（`/Game/..._C`）、`animations` 数组里的 `RenderOpacity` 与 `RenderTransform.Translation` 轨
+- **未支持**：属性绑定（Property Binding）、`BindWidget`、跨 WBP 命名槽引用。要这些只能走 MCP 的 `UMGToolSet` 或手改 Designer
 - 删除 JSON 文件**不会**删除资产，需手动删
 - 全量重建 WidgetTree：JSON 里声明的事件会被重建，但只在编辑器里手工加、JSON 里没有对应 `events` 的绑定，结构大改后可能失效
 - 插件 `Binaries` 不随 git，引擎升级后需按新版本重编
 
-## 菜单
+## 嵌入其它 WBP 实例
+
+父面板里摆子 WBP 实例（`WBP_InventoryPanel` 摆 `EquipmentPanel` / `BackpackPanel` 的做法）走 `class` 的生成类路径：
+
+```json
+{
+  "class": "/Game/UI/Inventory/WBP_EquipmentPanel.WBP_EquipmentPanel_C",
+  "className": "WBP_EquipmentPanel_C",
+  "name": "EquipmentPanel",
+  "isVariable": true,
+  "properties": {},
+  "slot": { "class": "/Script/UMG.HorizontalBoxSlot", "className": "HorizontalBoxSlot", "properties": { } }
+}
+```
+
+- 路径就是 `/Game/<目录>/<WBP名>.<WBP名>_C`，与 Designer 里手工拖入后导出的结果一致
+- **子 WBP 必须已经存在**才能被父导入。同一次编辑器启动的全量导入按目录顺序跑，父比子先处理就会失败：`无法加载控件类 '/Game/.../WBP_X.WBP_X_C'`，同时落一条 `Errors/UI__...error.json`
+- 该失败**不破坏旧资产**（原子导入）。子建好后再让父重试一次即可
+- **行尾加空格这类空白改动不一定触发重试**（hash 可能忽略空白），要改实质内容
+- 子 WBP 改版后父资产不必重建（父只存类引用），但 Designer 里已打开的父面板要重开预览才刷新
+
+## 不带编辑器也能改资产（commandlet + Python）
+
+导贴图、建材质、改贴图设置这类事不必开编辑器：
+
+```powershell
+& "<engine>/Binaries/Win64/UnrealEditor-Cmd.exe" "<项目>/X.uproject" `
+  -run=pythonscript -script="<脚本绝对路径>" -unattended -nopause -nosplash
+```
+
+脚本里 `import unreal`，执行完自动退出（不能依赖跨 tick 的等待）。踩过的坑：
+
+1. **`-script=` 路径里的 `\u` 会被当成 Unicode 转义吞掉**。实测 `...\Icons\ue_import.py` 被解析成 `...\Icons_import.py` 并报 `Could not load Python file`。脚本名别以 `ue` 开头，或把脚本放 `D:\Code\temp\` 下跑。
+2. **`does_asset_exist` 会误报 False**：命令模式没扫描资产注册表时，明明存在的资产也返回 False。开头先
+   `unreal.AssetRegistryHelpers.get_asset_registry().scan_paths_synchronous(["/Game"], True)`。
+3. **别猜 Python 接口名，先探测**：`hasattr(unreal, "CustomInput")`、`dir(unreal.MaterialEditingLibrary)`、`dir(unreal.MaterialExpressionCustom)`。猜错的脚本是整段失败，不是降级。
+4. **贴图设置别猜，从同类已有资产抄**：`load_asset(<同类贴图>)` 读 `compression_settings` / `srgb` / `mip_gen_settings` / `lod_group` / `never_stream` / `filter` / `address_x` / `address_y`，写到新资产上。UI 图标在本项目里的口径是 `TC_EDITOR_ICON` + `TEXTUREGROUP_UI` + 无 mip + `never_stream` + `Clamp`。
+5. **建材质**：`create_material_expression` + `connect_material_expressions` + `connect_material_property(expr, "", MaterialProperty.MP_OPACITY)`；复杂遮罩用 `MaterialExpressionCustom`（`unreal.CustomInput.set_editor_property("input_name", ...)` 组 `inputs`）。编译错误去 Output Log 的 `LogMaterial` 分类查。
+
+常用配方：**UI 冷却扇形遮罩**（`MD_UI` + `BLEND_TRANSLUCENT`，只连 `Opacity`，标量参数 `Percent`，0=就绪、1=整圆遮住、0.4=遮住 40%）。`MaterialExpressionCustom` 的 HLSL：
+
+```hlsl
+float2 p = UV - 0.5;
+float r = length(p) * 2.0;
+float a = atan2(p.x, -p.y) / 6.28318530718;  // 0 = 12 点，顺时针增大
+float ang = frac(a);
+return step(r, 1.0) * step(ang, Percent) * 0.72;   // 0.72 = 遮罩不透明度
+```
+
+角度映射别凭感觉写：UV 的 y 向下，`atan2(p.y, p.x)` 的 0 落在 3 点方向，再加常数偏移很容易得到一个「从 6 点开始」的遮罩。用 `atan2(p.x, -p.y)` 才能让 0 落在 12 点、随角度顺时针增大；要逆时针就把两个参数对调。
+
+要「剩余时间从满到空」把 `Percent` 传 `1 - t/Duration`，材质不用改。
+
+## 设计期外观 ≠ 运行期真相
+
+- 空 `Image`（无贴图）铺满后会画成**整格灰**。本项目的约定是图标由 C++ `SetBrushFromTexture` 喂，Designer 里看不到图是正常的，不是导入失败。
+- 多个实例共用同一个子 WBP 时，JSON 里的默认文案只有一份。两个技能槽都用 `WBP_AbilitySlot`，`Text_Key` 默认 `"1"`，第二个槽的 `2` **必须由代码写**，改 JSON 无效。
+- 实测记录：`Visibility: Collapsed` 的 `Image` / `Border` 在 Designer 里**仍会被画出来**（灰块、高亮框都看得见），而同一时刻用 `get_properties` 读回确实是 `Collapsed`。原因没查清，所以**不要用 Designer 截图判断显隐或状态**，以属性读数为准。
+
+## 验属性：refPath 直读，不看 Designer
+
+MCP `ObjectTools.get_properties` 能直接读资产里某个控件：
+
+```json
+{
+  "instance": { "refPath": "/Game/UI/HUD/WBP_AbilitySlot.WBP_AbilitySlot:WidgetTree.Img_Icon" },
+  "properties": ["Visibility", "Brush"]
+}
+```
+
+槽位是独立子对象，多一层路径：`:WidgetTree.<父控件名>.<Slot对象名>`，如 `:WidgetTree.Overlay_Slot.OverlaySlot_0`。稳妥做法是先读控件的 `Slot` 属性，它返回的 `refPath` 就是槽位对象路径，再拿它查 `HorizontalAlignment` / `VerticalAlignment` / `Padding` / `Size`。
+
+这条路径比「打开 Designer 截图肉眼看」可靠：属性错、对齐错、颜色错都能一次读出来。
+
+## 菜单（Tools > Widget Json Bridge）
 
 | 菜单项 | 作用 |
 |---|---|

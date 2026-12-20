@@ -1,5 +1,5 @@
 param(
-  [ValidateSet('all', 'github', 'pip', 'npm', 'hf')]
+  [ValidateSet('all', 'github', 'pip', 'npm', 'hf', 'pytorch')]
   [string]$Type = 'all',
   [int]$LimitSec = 6
 )
@@ -49,9 +49,13 @@ $sets = @{
     @{ Name = 'hf-mirror';  Url = 'https://hf-mirror.com/sentence-transformers/all-MiniLM-L6-v2/resolve/main/pytorch_model.bin' }
     @{ Name = 'official';   Url = 'https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/pytorch_model.bin' }
   )
+  pytorch = @(
+    @{ Name = 'sjtu';     Url = 'https://mirror.sjtu.edu.cn/pytorch-wheels/cu128/torch-2.8.0%2Bcu128-cp311-cp311-win_amd64.whl' }
+    @{ Name = 'official'; Url = 'https://download.pytorch.org/whl/cu128/torch-2.8.0%2Bcu128-cp311-cp311-win_amd64.whl' }
+  )
 }
 
-$selected = if ($Type -eq 'all') { @('github', 'pip', 'npm', 'hf') } else { @($Type) }
+$selected = if ($Type -eq 'all') { @('github', 'pip', 'npm', 'hf', 'pytorch') } else { @($Type) }
 
 foreach ($group in $selected) {
   Write-Host ""
